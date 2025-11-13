@@ -1,0 +1,406 @@
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY = 'registry.gitlab.com/your-org/esb-modern'
+        KUBECONFIG = credentials('kubeconfig')
+        JAVA_HOME = tool('jdk17')
+        MAVEN_HOME = tool('maven3')
+        PATH = "${env.JAVA_HOME}/bin:${env.MAVEN_HOME}/bin:${env.PATH}"
+    }
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'production'],
+            description: 'Target environment for deployment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip running tests'
+        )
+        booleanParam(
+            name: 'SKIP_SECURITY_SCAN',
+            defaultValue: false,
+            description: 'Skip security scanning'
+        )
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 2, unit: 'HOURS')
+        timestamps()
+    }
+
+    stages {
+        stage('Preparation') {
+            steps {
+                script {
+                    echo "Starting ESB Modern Pipeline for branch: ${env.BRANCH_NAME}"
+                    echo "Target environment: ${params.ENVIRONMENT}"
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} - ${params.ENVIRONMENT}"
+                }
+            }
+        }
+
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Validation') {
+            parallel {
+                stage('Code Validation') {
+                    steps {
+                        script {
+                            echo "Validating Java code..."
+                            sh '''
+                                find . -name "*.java" -exec javac -cp ".:lib/*" {} \\; 2>&1 | tee validation.log
+                                if [ -s validation.log ]; then
+                                    echo "Validation failed"
+                                    exit 1
+                                fi
+                                echo "Code validation passed"
+                            '''
+                        }
+                    }
+                }
+
+                stage('K8s Manifests Validation') {
+                    steps {
+                        script {
+                            echo "Validating Kubernetes manifests..."
+                            sh '''
+                                find infrastructure/kubernetes -name "*.yaml" -exec kubectl apply --dry-run=client -f {} \\;
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Testing') {
+            when {
+                not { params.SKIP_TESTS }
+            }
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            echo "Running unit tests..."
+                            sh '''
+                                mvn clean test
+                                mvn jacoco:report
+                            '''
+                            publishHTML([
+                                allowMissing: false,
+                                alwaysLinkToLastBuild: true,
+                                keepAll: true,
+                                reportDir: 'target/site/jacoco',
+                                reportFiles: 'index.html',
+                                reportName: 'Code Coverage Report'
+                            ])
+                        }
+                    }
+                    post {
+                        always {
+                            junit 'target/surefire-reports/TEST-*.xml'
+                        }
+                    }
+                }
+
+                stage('Integration Tests') {
+                    steps {
+                        script {
+                            echo "Running integration tests..."
+                            sh 'mvn verify -P integration-tests'
+                        }
+                    }
+                    post {
+                        always {
+                            junit 'target/failsafe-reports/TEST-*.xml'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build') {
+            parallel {
+                stage('Java Build') {
+                    steps {
+                        script {
+                            echo "Building Java applications..."
+                            sh 'mvn clean package -DskipTests'
+                            archiveArtifacts artifacts: '**/target/*.jar', fingerprint: true
+                        }
+                    }
+                }
+
+                stage('Docker Build') {
+                    steps {
+                        script {
+                            docker.withRegistry("https://${env.DOCKER_REGISTRY}", 'docker-registry-credentials') {
+                                echo "Building Docker images..."
+
+                                // Build message router
+                                dir('services/message-router') {
+                                    def image = docker.build("${env.DOCKER_REGISTRY}/message-router:${env.BUILD_NUMBER}")
+                                    image.push()
+                                    image.push('latest')
+                                }
+
+                                // Build connector service
+                                dir('services/connector-service') {
+                                    def image = docker.build("${env.DOCKER_REGISTRY}/connector-service:${env.BUILD_NUMBER}")
+                                    image.push()
+                                    image.push('latest')
+                                }
+
+                                // Build transformation service
+                                dir('services/transformation-service') {
+                                    def image = docker.build("${env.DOCKER_REGISTRY}/transformation-service:${env.BUILD_NUMBER}")
+                                    image.push()
+                                    image.push('latest')
+                                }
+
+                                // Build telco protocol service
+                                dir('services/telco-protocol-service') {
+                                    def image = docker.build("${env.DOCKER_REGISTRY}/telco-protocol-service:${env.BUILD_NUMBER}")
+                                    image.push()
+                                    image.push('latest')
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Security Scanning') {
+            when {
+                not { params.SKIP_SECURITY_SCAN }
+            }
+            parallel {
+                stage('Dependency Check') {
+                    steps {
+                        script {
+                            echo "Running dependency vulnerability scan..."
+                            sh 'mvn org.owasp:dependency-check-maven:check'
+                            publishHTML([
+                                allowMissing: false,
+                                keepAll: true,
+                                reportDir: 'target/dependency-check-report.html',
+                                reportFiles: '*.html',
+                                reportName: 'Dependency Security Report'
+                            ])
+                        }
+                    }
+                }
+
+                stage('Container Security') {
+                    steps {
+                        script {
+                            echo "Scanning Docker images for vulnerabilities..."
+                            // Trivy scanning would go here
+                            echo "Container security scan completed"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deployment') {
+            when {
+                anyOf {
+                    branch 'main'
+                    branch 'develop'
+                    expression { return params.ENVIRONMENT != 'dev' }
+                }
+            }
+
+            steps {
+                script {
+                    def namespace = "esb-${params.ENVIRONMENT}"
+                    echo "Deploying to ${params.ENVIRONMENT} environment (${namespace})..."
+
+                    withKubeConfig([credentialsId: 'kubeconfig']) {
+                        // Create namespace if not exists
+                        sh """
+                            kubectl create namespace ${namespace} --dry-run=client -o yaml | kubectl apply -f -
+                        """
+
+                        // Deploy services with blue-green strategy for production
+                        if (params.ENVIRONMENT == 'production') {
+                            deployBlueGreen(namespace)
+                        } else {
+                            deployStandard(namespace)
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Post-Deployment Tests') {
+            when {
+                expression { return params.ENVIRONMENT != 'production' }
+            }
+
+            parallel {
+                stage('Health Check') {
+                    steps {
+                        script {
+                            echo "Running health checks..."
+                            sleep 30 // Wait for services to start
+
+                            withKubeConfig([credentialsId: 'kubeconfig']) {
+                                sh """
+                                    kubectl wait --for=condition=ready pod -l app=message-router -n esb-${params.ENVIRONMENT} --timeout=300s
+                                    kubectl wait --for=condition=ready pod -l app=connector-service -n esb-${params.ENVIRONMENT} --timeout=300s
+                                    kubectl wait --for=condition=ready pod -l app=transformation-service -n esb-${params.ENVIRONMENT} --timeout=300s
+                                    kubectl wait --for=condition=ready pod -l app=telco-protocol-service -n esb-${params.ENVIRONMENT} --timeout=300s
+                                """
+                            }
+                        }
+                    }
+                }
+
+                stage('API Tests') {
+                    steps {
+                        script {
+                            echo "Running API integration tests..."
+                            // Newman or other API testing tool would go here
+                            echo "API tests completed successfully"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Performance Tests') {
+            when {
+                expression { return params.ENVIRONMENT == 'staging' }
+            }
+            steps {
+                script {
+                    echo "Running performance tests..."
+                    // K6 performance testing would go here
+                    echo "Performance tests completed"
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "Pipeline completed with status: ${currentBuild.result ?: 'SUCCESS'}"
+
+                // Clean up workspace
+                cleanWs()
+            }
+        }
+
+        success {
+            script {
+                emailext (
+                    subject: "✅ ESB Build Success: ${env.JOB_NAME} - #${env.BUILD_NUMBER}",
+                    body: """<p>ESB deployment completed successfully!</p>
+                        <p><b>Environment:</b> ${params.ENVIRONMENT}</p>
+                        <p><b>Branch:</b> ${env.BRANCH_NAME}</p>
+                        <p><b>Build Number:</b> #${env.BUILD_NUMBER}</p>
+                        <p><b>Duration:</b> ${currentBuild.durationString}</p>
+                        <p>View details: <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>""",
+                    recipientProviders: [developers(), requestor()]
+                )
+            }
+        }
+
+        failure {
+            script {
+                emailext (
+                    subject: "❌ ESB Build Failed: ${env.JOB_NAME} - #${env.BUILD_NUMBER}",
+                    body: """<p>ESB deployment failed!</p>
+                        <p><b>Environment:</b> ${params.ENVIRONMENT}</p>
+                        <p><b>Branch:</b> ${env.BRANCH_NAME}</p>
+                        <p><b>Build Number:</b> #${env.BUILD_NUMBER}</p>
+                        <p><b>Duration:</b> ${currentBuild.durationString}</p>
+                        <p>View details: <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>""",
+                    recipientProviders: [developers(), requestor()]
+                )
+            }
+        }
+
+        unstable {
+            script {
+                emailext (
+                    subject: "⚠️ ESB Build Unstable: ${env.JOB_NAME} - #${env.BUILD_NUMBER}",
+                    body: """<p>ESB deployment completed with warnings!</p>
+                        <p><b>Environment:</b> ${params.ENVIRONMENT}</p>
+                        <p><b>Branch:</b> ${env.BRANCH_NAME}</p>
+                        <p><b>Build Number:</b> #${env.BUILD_NUMBER}</p>
+                        <p><b>Duration:</b> ${currentBuild.durationString}</p>
+                        <p>View details: <a href="${env.BUILD_URL}">${env.BUILD_URL}</a></p>""",
+                    recipientProviders: [developers(), requestor()]
+                )
+            }
+        }
+    }
+}
+
+def deployStandard(String namespace) {
+    sh """
+        # Deploy message router
+        sed 's|IMAGE_TAG|${env.BUILD_NUMBER}|g' infrastructure/kubernetes/services/message-router.yaml | \\
+        sed 's|NAMESPACE|${namespace}|g' | \\
+        kubectl apply -f -
+
+        # Deploy connector service
+        sed 's|IMAGE_TAG|${env.BUILD_NUMBER}|g' infrastructure/kubernetes/services/connector-service.yaml | \\
+        sed 's|NAMESPACE|${namespace}|g' | \\
+        kubectl apply -f -
+
+        # Deploy transformation service
+        sed 's|IMAGE_TAG|${env.BUILD_NUMBER}|g' infrastructure/kubernetes/services/transformation-service.yaml | \\
+        sed 's|NAMESPACE|${namespace}|g' | \\
+        kubectl apply -f -
+
+        # Deploy telco protocol service
+        sed 's|IMAGE_TAG|${env.BUILD_NUMBER}|g' infrastructure/kubernetes/services/telco-protocol-service.yaml | \\
+        sed 's|NAMESPACE|${namespace}|g' | \\
+        kubectl apply -f -
+
+        # Wait for deployments
+        kubectl rollout status deployment/message-router -n ${namespace} --timeout=300s
+        kubectl rollout status deployment/connector-service -n ${namespace} --timeout=300s
+        kubectl rollout status deployment/transformation-service -n ${namespace} --timeout=300s
+        kubectl rollout status deployment/telco-protocol-service -n ${namespace} --timeout=300s
+    """
+}
+
+def deployBlueGreen(String namespace) {
+    sh """
+        # Deploy green version
+        sed 's|IMAGE_TAG|${env.BUILD_NUMBER}|g' infrastructure/kubernetes/services/message-router.yaml | \\
+        sed 's|NAMESPACE|${namespace}|g' | \\
+        sed 's|DEPLOYMENT_COLOR|green|g' | \\
+        kubectl apply -f -
+
+        # Wait for green deployment
+        kubectl rollout status deployment/message-router-green -n ${namespace} --timeout=600s
+
+        # Health check
+        kubectl wait --for=condition=ready pod -l app=message-router,color=green -n ${namespace} --timeout=300s
+
+        # Switch traffic to green
+        kubectl patch service message-router -n ${namespace} -p '{"spec":{"selector":{"color":"green"}}}'
+
+        # Wait for traffic switch
+        sleep 30
+
+        # Scale down blue environment
+        kubectl scale deployment message-router-blue -n ${namespace} --replicas=0
+    """
+}

@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-platform
+  labels:
+    name: esb-platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-monitoring
+  labels:
+    name: esb-monitoring
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-security
+  labels:
+    name: esb-security

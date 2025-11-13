@@ -1,0 +1,64 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: message-router
+
+  r2dbc:
+    url: r2dbc:postgresql://postgres.esb-platform.svc.cluster.local:5432/esb_platform
+    username: ${DB_USER:esb_user}
+    password: ${DB_PASSWORD:esb_password123}
+    properties:
+      ssl: false
+
+  kafka:
+    bootstrap-servers: kafka.esb-platform.svc.cluster.local:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      acks: all
+      retries: 3
+      properties:
+        enable.idempotence: true
+    consumer:
+      group-id: message-router-group
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: com.esb.common.model
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: https://keycloak.esb-security.svc.cluster.local:8443/realms/esb-realm
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      show-details: always
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+
+logging:
+  level:
+    com.esb.router: INFO
+    org.springframework.kafka: WARN
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] %-5level %logger{36} - %msg%n"
+
+esb:
+  router:
+    cache-size: 1000
+    timeout-seconds: 30
+    retry-attempts: 3

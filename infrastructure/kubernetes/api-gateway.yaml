@@ -1,0 +1,519 @@
+# Kong API Gateway Configuration
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-gateway
+  labels:
+    name: esb-gateway
+    istio-injection: enabled
+
+---
+# Kong Database Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kong-config
+  namespace: esb-gateway
+data:
+  kong.conf: |
+    # Kong Configuration
+    prefix = /usr/local/kong/
+    database = postgres
+    pg_host = postgres-kong
+    pg_port = 5432
+    pg_user = kong
+    pg_password = kong_password
+    pg_database = kong
+    dns_resolver = 8.8.8.8
+
+    # Network Configuration
+    proxy_listen = 0.0.0.0:8000, 0.0.0.0:8443 ssl
+    admin_listen = 0.0.0.0:8001, 0.0.0.0:8444 ssl
+    admin_gui_listen = 0.0.0.0:8002, 0.0.0.0:8445 ssl
+
+    # Security Configuration
+    ssl_cipher_suite = modern
+    ssl_protocols = TLSv1.2 TLSv1.3
+    ssl_cert = /etc/kong/ssl/kong.crt
+    ssl_cert_key = /etc/kong/ssl/kong.key
+
+    # Performance Configuration
+    nginx_worker_processes = auto
+    nginx_worker_connections = 16384
+    client_max_body_size = 50m
+    client_body_timeout = 60s
+    client_header_timeout = 60s
+
+    # Plugin Configuration
+    plugins = bundled,jwt,oauth2,rate-limiting,request-size-limiting,correlation-id
+    anonymous_reports = off
+
+---
+# Kong Database (PostgreSQL)
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres-kong
+  namespace: esb-gateway
+spec:
+  serviceName: postgres-kong
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-kong
+  template:
+    metadata:
+      labels:
+        app: postgres-kong
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:15.0
+        env:
+        - name: POSTGRES_DB
+          value: kong
+        - name: POSTGRES_USER
+          value: kong
+        - name: POSTGRES_PASSWORD
+          value: kong_password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        ports:
+        - containerPort: 5432
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "250m"
+        livenessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - kong
+            - -d
+            - kong
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - kong
+            - -d
+            - kong
+          initialDelaySeconds: 5
+          periodSeconds: 5
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 5Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-kong
+  namespace: esb-gateway
+spec:
+  selector:
+    app: postgres-kong
+  ports:
+  - port: 5432
+    targetPort: 5432
+  type: ClusterIP
+
+---
+# Kong Database Migration
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kong-migration
+  namespace: esb-gateway
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: kong-migration
+        image: kong:3.2
+        command:
+        - /bin/sh
+        - -c
+        - |
+          until nc -z postgres-kong 5432; do
+            echo "Waiting for postgres..."
+            sleep 2
+          done
+
+          kong migrations bootstrap
+        envFrom:
+        - configMapRef:
+            name: kong-config
+        env:
+        - name: KONG_DATABASE
+          value: postgres
+        - name: KONG_PG_HOST
+          value: postgres-kong
+        - name: KONG_PG_USER
+          value: kong
+        - name: KONG_PG_PASSWORD
+          value: kong_password
+        - name: KONG_PG_DATABASE
+          value: kong
+
+---
+# Kong Gateway
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kong-gateway
+  namespace: esb-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: kong-gateway
+  template:
+    metadata:
+      labels:
+        app: kong-gateway
+    spec:
+      containers:
+      - name: kong-gateway
+        image: kong:3.2
+        ports:
+        - containerPort: 8000
+          name: proxy
+        - containerPort: 8443
+          name: proxy-ssl
+        - containerPort: 8001
+          name: admin
+        - containerPort: 8444
+          name: admin-ssl
+        - containerPort: 8002
+          name: admin-gui
+        - containerPort: 8445
+          name: admin-gui-ssl
+        envFrom:
+        - configMapRef:
+            name: kong-config
+        env:
+        - name: KONG_DATABASE
+          value: postgres
+        - name: KONG_PG_HOST
+          value: postgres-kong
+        - name: KONG_PG_USER
+          value: kong
+        - name: KONG_PG_PASSWORD
+          value: kong_password
+        - name: KONG_PG_DATABASE
+          value: kong
+        - name: KONG_PROXY_ACCESS_LOG
+          value: /dev/stdout
+        - name: KONG_ADMIN_ACCESS_LOG
+          value: /dev/stdout
+        - name: KONG_PROXY_ERROR_LOG
+          value: /dev/stderr
+        - name: KONG_ADMIN_ERROR_LOG
+          value: /dev/stderr
+        - name: KONG_ADMIN_LISTEN
+          value: 0.0.0.0:8001
+        volumeMounts:
+        - name: kong-ssl
+          mountPath: /etc/kong/ssl
+          readOnly: true
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /
+            port: 8001
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 8001
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: kong-ssl
+        secret:
+          secretName: kong-ssl-certificate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kong-proxy
+  namespace: esb-gateway
+spec:
+  selector:
+    app: kong-gateway
+  type: LoadBalancer
+  ports:
+  - name: proxy
+    port: 80
+    targetPort: 8000
+    protocol: TCP
+  - name: proxy-ssl
+    port: 443
+    targetPort: 8443
+    protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kong-admin
+  namespace: esb-gateway
+spec:
+  selector:
+    app: kong-gateway
+  type: ClusterIP
+  ports:
+  - name: admin
+    port: 8001
+    targetPort: 8001
+  - name: admin-ssl
+    port: 8444
+    targetPort: 8444
+  - name: admin-gui
+    port: 8002
+    targetPort: 8002
+  - name: admin-gui-ssl
+    port: 8445
+    targetPort: 8445
+
+---
+# SSL Certificate for Kong
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kong-ssl-certificate
+  namespace: esb-gateway
+type: kubernetes.io/tls
+data:
+  tls.crt: |
+    LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCi4uLi5jb250ZW50IG9mIFRTTCBjZXJ0aWZpY2F0ZQ==
+  tls.key: |
+    LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCi4uLi5jb250ZW50IG9mIFRTTCBwcml2YXRlIGtleQ==
+
+---
+# Kong Ingress Controller Configuration
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kong-ingress
+  namespace: esb-gateway
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/backend-protocol: HTTPS
+    nginx.ingress.kubernetes.io/proxy-body-size: 50m
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "60"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "60"
+spec:
+  tls:
+  - hosts:
+    - api.esb.local
+    secretName: kong-tls
+  rules:
+  - host: api.esb.local
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: kong-proxy
+            port:
+              number: 80
+
+---
+# Kong API Configuration
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: rate-limiting
+  namespace: esb-gateway
+config:
+  minute: 1000
+  hour: 10000
+  day: 100000
+  fault_tolerant: true
+plugin: rate-limiting
+
+---
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: request-size-limiting
+  namespace: esb-gateway
+config:
+  allowed_payload_size: 50
+plugin: request-size-limiting
+
+---
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: cors
+  namespace: esb-gateway
+config:
+  origins:
+  - "*"
+  methods:
+  - GET
+  - POST
+  - PUT
+  - DELETE
+  - OPTIONS
+  headers:
+  - Accept
+  - Accept-Version
+  - Content-Length
+  - Content-MD5
+  - Content-Type
+  - Date
+  - Authorization
+  - X-Request-ID
+  exposed_headers:
+  - X-Request-ID
+plugin: cors
+
+---
+# ESB Service Routes
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: esb-services
+  namespace: esb-gateway
+  annotations:
+    kubernetes.io/ingress.class: kong
+    konghq.com/plugins: rate-limiting,request-size-limiting,cors
+    konghq.com/strip-path: "true"
+spec:
+  rules:
+  - host: api.esb.local
+    http:
+      paths:
+      - path: /api/v1/router
+        pathType: Prefix
+        backend:
+          service:
+            name: message-router
+            namespace: esb-core
+            port:
+              number: 8080
+      - path: /api/v1/connectors
+        pathType: Prefix
+        backend:
+          service:
+            name: connector-service
+            namespace: esb-core
+            port:
+              number: 8080
+      - path: /api/v1/transform
+        pathType: Prefix
+        backend:
+          service:
+            name: transformation-service
+            namespace: esb-core
+            port:
+              number: 8080
+      - path: /api/v1/telco
+        pathType: Prefix
+        backend:
+          service:
+            name: telco-protocol-service
+            namespace: esb-telco
+            port:
+              number: 8080
+      - path: /api/v1/call-control
+        pathType: Prefix
+        backend:
+          service:
+            name: call-control-service
+            namespace: esb-telco
+            port:
+              number: 8080
+      - path: /api/v1/network-management
+        pathType: Prefix
+        backend:
+          service:
+            name: network-management-service
+            namespace: esb-telco
+            port:
+              number: 8080
+
+---
+# Kong Consumer Configuration
+apiVersion: configuration.konghq.com/v1
+kind: KongConsumer
+metadata:
+  name: esb-internal
+  namespace: esb-gateway
+  annotations:
+    kubernetes.io/ingress.class: kong
+username: esb-internal-user
+custom_id: esb-internal
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: esb-internal-credentials
+  namespace: esb-gateway
+  annotations:
+    kubernetes.io/ingress.class: kong
+stringData:
+  key: esb-internal-api-key
+  jwt-secret: esb-jwt-secret-key
+
+---
+# JWT Plugin Configuration
+apiVersion: configuration.konghq.com/v1
+kind: KongPlugin
+metadata:
+  name: jwt-authentication
+  namespace: esb-gateway
+plugin: jwt
+config:
+  secret_is_base64: false
+  algorithm: HS256
+
+---
+# Service Discovery Integration
+apiVersion: v1
+kind: Service
+metadata:
+  name: kong-service-discovery
+  namespace: esb-gateway
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9542"
+spec:
+  selector:
+    app: kong-gateway
+  ports:
+  - name: prometheus
+    port: 9542
+    targetPort: 9542
+    protocol: TCP

@@ -1,0 +1,75 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: esb-gateway
+  namespace: esb-platform
+  annotations:
+    kubernetes.io/ingress.class: nginx
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+  - hosts:
+    - esb-api.yourdomain.com
+    - esb.yourdomain.com
+    secretName: esb-tls
+  rules:
+  - host: esb-api.yourdomain.com
+    http:
+      paths:
+      - path: /api/v1/router
+        pathType: Prefix
+        backend:
+          service:
+            name: message-router
+            port:
+              number: 8082
+      - path: /api/v1/connectors
+        pathType: Prefix
+        backend:
+          service:
+            name: connector-service
+            port:
+              number: 8083
+      - path: /api/v1/transformations
+        pathType: Prefix
+        backend:
+          service:
+            name: transformation-service
+            port:
+              number: 8084
+      - path: /api/v1/protocols
+        pathType: Prefix
+        backend:
+          service:
+            name: telco-protocol-service
+            port:
+              number: 8085
+  - host: esb.yourdomain.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: grafana
+            port:
+              number: 3000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: esb-gateway
+  namespace: esb-platform
+spec:
+  selector:
+    app: nginx-ingress
+  ports:
+  - port: 80
+    targetPort: 80
+    name: http
+  - port: 443
+    targetPort: 443
+    name: https
+  type: LoadBalancer

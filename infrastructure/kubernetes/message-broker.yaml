@@ -1,0 +1,320 @@
+# Apache Kafka Cluster Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-config
+  namespace: esb-platform
+data:
+  server.properties: |
+    # Broker Configuration
+    broker.id=1
+    listeners=PLAINTEXT://:9092,SSL://:9093
+    advertised.listeners=PLAINTEXT://kafka-broker:9092,SSL://kafka-broker:9093
+    listener.security.protocol.map=PLAINTEXT:PLAINTEXT,SSL:SSL
+    inter.broker.listener.name=PLAINTEXT
+
+    # Network Configuration
+    num.network.threads=3
+    num.io.threads=8
+    socket.send.buffer.bytes=102400
+    socket.receive.buffer.bytes=102400
+    socket.request.max.bytes=104857600
+
+    # Log Configuration
+    log.dirs=/kafka-logs
+    num.partitions=3
+    num.recovery.threads.per.data.dir=1
+    offsets.topic.replication.factor=1
+    transaction.state.log.replication.factor=1
+    transaction.state.log.min.isr=1
+
+    # Performance Configuration
+    log.retention.hours=168
+    log.segment.bytes=1073741824
+    log.retention.check.interval.ms=300000
+    auto.create.topics.enable=true
+    default.replication.factor=1
+
+    # Zookeeper Configuration
+    zookeeper.connect=zookeeper:2181
+    zookeeper.connection.timeout.ms=18000
+    group.initial.rebalance.delay.ms=0
+
+  zookeeper.properties: |
+    tickTime=2000
+    dataDir=/var/lib/zookeeper/data
+    dataLogDir=/var/lib/zookeeper/log
+    clientPort=2181
+    maxClientCnxns=60
+    initLimit=5
+    syncLimit=2
+    server.1=0.0.0.0:2888:3888
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka-broker
+  namespace: esb-platform
+spec:
+  serviceName: kafka-broker
+  replicas: 3
+  selector:
+    matchLabels:
+      app: kafka-broker
+  template:
+    metadata:
+      labels:
+        app: kafka-broker
+    spec:
+      containers:
+      - name: kafka-broker
+        image: confluentinc/cp-kafka:7.2.1
+        ports:
+        - containerPort: 9092
+          name: plaintext
+        - containerPort: 9093
+          name: ssl
+        env:
+        - name: KAFKA_BROKER_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: KAFKA_ZOOKEEPER_CONNECT
+          value: "zookeeper:2181"
+        - name: KAFKA_LISTENERS
+          value: "PLAINTEXT://0.0.0.0:9092,SSL://0.0.0.0:9093"
+        - name: KAFKA_ADVERTISED_LISTENERS
+          value: "PLAINTEXT://$(POD_NAME).kafka-broker:9092,SSL://$(POD_NAME).kafka-broker:9093"
+        - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+          value: "PLAINTEXT:PLAINTEXT,SSL:SSL"
+        - name: KAFKA_INTER_BROKER_LISTENER_NAME
+          value: "PLAINTEXT"
+        - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+          value: "1"
+        - name: KAFKA_AUTO_CREATE_TOPICS_ENABLE
+          value: "true"
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        volumeMounts:
+        - name: kafka-storage
+          mountPath: /var/lib/kafka/data
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+  volumeClaimTemplates:
+  - metadata:
+      name: kafka-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 10Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-broker
+  namespace: esb-platform
+spec:
+  selector:
+    app: kafka-broker
+  ports:
+  - port: 9092
+    name: plaintext
+  - port: 9093
+    name: ssl
+  type: ClusterIP
+
+---
+# Zookeeper StatefulSet
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: zookeeper
+  namespace: esb-platform
+spec:
+  serviceName: zookeeper
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zookeeper
+  template:
+    metadata:
+      labels:
+        app: zookeeper
+    spec:
+      containers:
+      - name: zookeeper
+        image: confluentinc/cp-zookeeper:7.2.1
+        ports:
+        - containerPort: 2181
+          name: client
+        - containerPort: 2888
+          name: server
+        - containerPort: 3888
+          name: leader-election
+        env:
+        - name: ZOOKEEPER_CLIENT_PORT
+          value: "2181"
+        - name: ZOOKEEPER_TICK_TIME
+          value: "2000"
+        - name: ZOOKEEPER_SERVER_ID
+          value: "1"
+        volumeMounts:
+        - name: zookeeper-storage
+          mountPath: /var/lib/zookeeper/data
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+  volumeClaimTemplates:
+  - metadata:
+      name: zookeeper-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 5Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zookeeper
+  namespace: esb-platform
+spec:
+  selector:
+    app: zookeeper
+  ports:
+  - port: 2181
+    name: client
+  - port: 2888
+    name: server
+  - port: 3888
+    name: leader-election
+  type: ClusterIP
+
+---
+# Redis Cluster for Caching
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: esb-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7.0.5-alpine
+        ports:
+        - containerPort: 6379
+        command:
+        - redis-server
+        - --appendonly
+        - "yes"
+        - --requirepass
+        - $(REDIS_PASSWORD)
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-secret
+              key: password
+        volumeMounts:
+        - name: redis-storage
+          mountPath: /data
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "250m"
+      volumes:
+      - name: redis-storage
+        emptyDir: {}
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: esb-platform
+spec:
+  selector:
+    app: redis
+  ports:
+  - port: 6379
+    targetPort: 6379
+  type: ClusterIP
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-secret
+  namespace: esb-platform
+type: Opaque
+data:
+  password: cmVkaXNwYXNzd29yZDEyMw==  # redispassword123
+
+---
+# Kafka Topics Initialization
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kafka-topics-init
+  namespace: esb-platform
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: kafka-topics-creator
+        image: confluentinc/cp-kafka:7.2.1
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          # Wait for Kafka to be ready
+          cub kafka-ready -b kafka-broker:9092 1 60
+
+          # Create ESB topics
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-messages --partitions 6 --replication-factor 1 --config cleanup.policy=delete --config retention.ms=86400000
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-events --partitions 3 --replication-factor 1 --config cleanup.policy=compact
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-commands --partitions 3 --replication-factor 1 --config cleanup.policy=delete
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-transformations --partitions 3 --replication-factor 1 --config cleanup.policy=delete
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-monitoring --partitions 1 --replication-factor 1 --config cleanup.policy=delete
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-telco-events --partitions 3 --replication-factor 1 --config cleanup.policy=delete
+
+          kafka-topics --create --if-not-exists --bootstrap-server kafka-broker:9092 --topic esb-call-records --partitions 6 --replication-factor 1 --config cleanup.policy=delete
+
+          echo "Kafka topics created successfully"
+        env:
+        - name: KAFKA_BROKER_ID
+          value: "1"
+        - name: KAFKA_ZOOKEEPER_CONNECT
+          value: "zookeeper:2181"

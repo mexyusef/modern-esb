@@ -1,0 +1,401 @@
+# Modern ESB GitLab CI/CD Pipeline
+stages:
+  - validate
+  - test
+  - build
+  - security-scan
+  - deploy-dev
+  - integration-test
+  - deploy-staging
+  - performance-test
+  - deploy-production
+
+variables:
+  DOCKER_REGISTRY: "registry.gitlab.com/your-org/esb-modern"
+  KUBERNETES_NAMESPACE_DEV: "esb-dev"
+  KUBERNETES_NAMESPACE_STAGING: "esb-staging"
+  KUBERNETES_NAMESPACE_PROD: "esb-core"
+  MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
+  SONAR_HOST_URL: "https://sonarcloud.io"
+  JAVA_VERSION: "17"
+
+# Cache Maven dependencies
+cache:
+  paths:
+    - .m2/repository/
+  key: "$CI_COMMIT_REF_SLUG"
+
+# Template for Java builds
+.java-build-template: &java-build-template
+  image: openjdk:17-jdk-slim
+  before_script:
+    - apt-get update -y && apt-get install -y git maven curl
+    - export MAVEN_HOME="/usr/share/maven"
+    - export PATH="$MAVEN_HOME/bin:$PATH"
+
+# Template for Docker builds
+.docker-build-template: &docker-build-template
+  image: docker:20.10.16
+  services:
+    - docker:20.10.16-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+
+# Template for K8s deployment
+.k8s-deploy-template: &k8s-deploy-template
+  image: bitnami/kubectl:latest
+  before_script:
+    - kubectl config use-context $KUBE_CONTEXT
+    - export KUBECONFIG=$KUBE_CONFIG
+
+# ==================== VALIDATION STAGE ====================
+
+validate-code:
+  <<: *java-build-template
+  stage: validate
+  script:
+    - echo "Validating Java code..."
+    - find . -name "*.java" -exec javac -cp ".:lib/*" {} \; 2>&1 | tee validation.log
+    - if [ -s validation.log ]; then echo "Validation failed"; exit 1; fi
+    - echo "Code validation passed"
+  only:
+    - merge_requests
+    - main
+    - develop
+
+validate-k8s:
+  stage: validate
+  image: bitnami/kubectl:latest
+  script:
+    - echo "Validating Kubernetes manifests..."
+    - find infrastructure/kubernetes -name "*.yaml" -exec kubectl apply --dry-run=client -f {} \;
+    - echo "Kubernetes manifests validation passed"
+  only:
+    - merge_requests
+    - main
+    - develop
+
+# ==================== TESTING STAGE ====================
+
+unit-tests:
+  <<: *java-build-template
+  stage: test
+  script:
+    - echo "Running unit tests..."
+    - mvn clean test
+    - mvn jacoco:report
+    - cat target/site/jacoco/index.html | grep -o 'Total.*[0-9]\+%' | head -1
+  coverage: '/Total.*([0-9]{1,3})%/'
+  artifacts:
+    reports:
+      junit:
+        - target/surefire-reports/TEST-*.xml
+    paths:
+      - target/site/jacoco/
+    expire_in: 1 week
+  only:
+    - merge_requests
+    - main
+    - develop
+
+integration-tests:
+  <<: *java-build-template
+  stage: test
+  script:
+    - echo "Running integration tests..."
+    - mvn verify -P integration-tests
+  artifacts:
+    reports:
+      junit:
+        - target/failsafe-reports/TEST-*.xml
+  dependencies:
+    - unit-tests
+  only:
+    - main
+    - develop
+
+# ==================== BUILD STAGE ====================
+
+build-java:
+  <<: *java-build-template
+  stage: build
+  script:
+    - echo "Building Java applications..."
+    - mvn clean package -DskipTests
+    - ls -la target/*.jar
+  artifacts:
+    paths:
+      - "**/target/*.jar"
+    expire_in: 1 week
+  dependencies:
+    - unit-tests
+  only:
+    - main
+    - develop
+
+build-docker-images:
+  <<: *docker-build-template
+  stage: build
+  script:
+    - echo "Building Docker images..."
+    - |
+      # Build message router service
+      cd services/message-router
+      docker build -t $CI_REGISTRY_IMAGE/message-router:$CI_COMMIT_SHA .
+      docker tag $CI_REGISTRY_IMAGE/message-router:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/message-router:latest
+      docker push $CI_REGISTRY_IMAGE/message-router:$CI_COMMIT_SHA
+      docker push $CI_REGISTRY_IMAGE/message-router:latest
+
+      # Build connector service
+      cd ../connector-service
+      docker build -t $CI_REGISTRY_IMAGE/connector-service:$CI_COMMIT_SHA .
+      docker tag $CI_REGISTRY_IMAGE/connector-service:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/connector-service:latest
+      docker push $CI_REGISTRY_IMAGE/connector-service:$CI_COMMIT_SHA
+      docker push $CI_REGISTRY_IMAGE/connector-service:latest
+
+      # Build transformation service
+      cd ../transformation-service
+      docker build -t $CI_REGISTRY_IMAGE/transformation-service:$CI_COMMIT_SHA .
+      docker tag $CI_REGISTRY_IMAGE/transformation-service:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/transformation-service:latest
+      docker push $CI_REGISTRY_IMAGE/transformation-service:$CI_COMMIT_SHA
+      docker push $CI_REGISTRY_IMAGE/transformation-service:latest
+
+      # Build telco protocol service
+      cd ../telco-protocol-service
+      docker build -t $CI_REGISTRY_IMAGE/telco-protocol-service:$CI_COMMIT_SHA .
+      docker tag $CI_REGISTRY_IMAGE/telco-protocol-service:$CI_COMMIT_SHA $CI_REGISTRY_IMAGE/telco-protocol-service:latest
+      docker push $CI_REGISTRY_IMAGE/telco-protocol-service:$CI_COMMIT_SHA
+      docker push $CI_REGISTRY_IMAGE/telco-protocol-service:latest
+  dependencies:
+    - build-java
+  only:
+    - main
+    - develop
+
+# ==================== SECURITY SCAN STAGE ====================
+
+security-scan:
+  <<: *java-build-template
+  stage: security-scan
+  script:
+    - echo "Running security scan..."
+    - curl -sL https://raw.githubusercontent.com/dependency-check/Dependency-Check/main/data/odb.json -o odb.json
+    - mvn org.owasp:dependency-check-maven:check
+  artifacts:
+    reports:
+      sast: gl-sast-report.json
+    paths:
+      - target/dependency-check-report.html
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    - main
+    - develop
+
+container-scan:
+  stage: security-scan
+  image: aquasec/trivy:latest
+  script:
+    - echo "Scanning Docker images for vulnerabilities..."
+    - |
+      trivy image --format json --output message-router-scan.json $CI_REGISTRY_IMAGE/message-router:$CI_COMMIT_SHA
+      trivy image --format json --output connector-service-scan.json $CI_REGISTRY_IMAGE/connector-service:$CI_COMMIT_SHA
+      trivy image --format json --output transformation-service-scan.json $CI_REGISTRY_IMAGE/transformation-service:$CI_COMMIT_SHA
+      trivy image --format json --output telco-protocol-service-scan.json $CI_REGISTRY_IMAGE/telco-protocol-service:$CI_COMMIT_SHA
+  artifacts:
+    reports:
+      container_scanning:
+        - message-router-scan.json
+        - connector-service-scan.json
+        - transformation-service-scan.json
+        - telco-protocol-service-scan.json
+    expire_in: 1 week
+  allow_failure: true
+  only:
+    - main
+    - develop
+
+# ==================== DEPLOYMENT STAGE ====================
+
+deploy-dev:
+  <<: *k8s-deploy-template
+  stage: deploy-dev
+  script:
+    - echo "Deploying to development environment..."
+    - kubectl apply -f infrastructure/kubernetes/namespace-dev.yaml
+    - |
+      # Deploy message router
+      sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/message-router.yaml | \
+      sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_DEV|g" | \
+      kubectl apply -f -
+
+      # Deploy connector service
+      sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/connector-service.yaml | \
+      sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_DEV|g" | \
+      kubectl apply -f -
+
+      # Deploy transformation service
+      sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/transformation-service.yaml | \
+      sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_DEV|g" | \
+      kubectl apply -f -
+
+      # Deploy telco protocol service
+      sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/telco-protocol-service.yaml | \
+      sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_DEV|g" | \
+      kubectl apply -f -
+
+    - echo "Waiting for deployments to be ready..."
+    - kubectl rollout status deployment/message-router -n $KUBERNETES_NAMESPACE_DEV --timeout=300s
+    - kubectl rollout status deployment/connector-service -n $KUBERNETES_NAMESPACE_DEV --timeout=300s
+    - kubectl rollout status deployment/transformation-service -n $KUBERNETES_NAMESPACE_DEV --timeout=300s
+    - kubectl rollout status deployment/telco-protocol-service -n $KUBERNETES_NAMESPACE_DEV --timeout=300s
+  environment:
+    name: development
+    url: https://dev.esb.local
+  dependencies:
+    - build-docker-images
+  only:
+    - develop
+
+# ==================== INTEGRATION TEST STAGE ====================
+
+integration-tests-dev:
+  stage: integration-test
+  image: postman/newman:alpine
+  script:
+    - echo "Running integration tests against development environment..."
+    - newman run tests/integration/esb-api-tests.json --environment tests/integration/dev-environment.json --reporters cli,junit --reporter-junit-export integration-test-results.xml
+  artifacts:
+    reports:
+      junit: integration-test-results.xml
+  environment:
+    name: development
+  dependencies:
+    - deploy-dev
+  only:
+    - develop
+
+# ==================== STAGING DEPLOYMENT ====================
+
+deploy-staging:
+  <<: *k8s-deploy-template
+  stage: deploy-staging
+  script:
+    - echo "Deploying to staging environment..."
+    - kubectl apply -f infrastructure/kubernetes/namespace-staging.yaml
+    - |
+      # Deploy all services to staging
+      for service in message-router connector-service transformation-service telco-protocol-service; do
+        sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/$service.yaml | \
+        sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_STAGING|g" | \
+        kubectl apply -f -
+      done
+
+    - echo "Waiting for deployments to be ready..."
+    for service in message-router connector-service transformation-service telco-protocol-service; do
+      kubectl rollout status deployment/$service -n $KUBERNETES_NAMESPACE_STAGING --timeout=600s
+    done
+  environment:
+    name: staging
+    url: https://staging.esb.local
+  when: manual
+  dependencies:
+    - integration-tests-dev
+  only:
+    - main
+
+# ==================== PERFORMANCE TESTING ====================
+
+performance-tests:
+  stage: performance-test
+  image: grafana/k6:latest
+  script:
+    - echo "Running performance tests against staging environment..."
+    - k6 run --out json=performance-results.json tests/performance/load-test.js
+  artifacts:
+    reports:
+      performance: performance-results.json
+  environment:
+    name: staging
+  dependencies:
+    - deploy-staging
+  only:
+    - main
+
+# ==================== PRODUCTION DEPLOYMENT ====================
+
+deploy-production:
+  <<: *k8s-deploy-template
+  stage: deploy-production
+  script:
+    - echo "Deploying to production environment..."
+    - |
+      # Blue-green deployment strategy
+      kubectl apply -f infrastructure/kubernetes/namespace-prod.yaml
+
+      # Deploy to green environment first
+      sed "s|IMAGE_TAG|$CI_COMMIT_SHA|g" infrastructure/kubernetes/services/message-router.yaml | \
+      sed "s|NAMESPACE|$KUBERNETES_NAMESPACE_PROD|g" | \
+      sed "s|DEPLOYMENT_COLOR|green|g" | \
+      kubectl apply -f -
+
+      # Wait for green deployment
+      kubectl rollout status deployment/message-router-green -n $KUBERNETES_NAMESPACE_PROD --timeout=600s
+
+      # Health check
+      kubectl wait --for=condition=ready pod -l app=message-router,color=green -n $KUBERNETES_NAMESPACE_PROD --timeout=300s
+
+      # Switch traffic to green
+      kubectl patch service message-router -n $KUBERNETES_NAMESPACE_PROD -p '{"spec":{"selector":{"color":"green"}}}'
+
+      # Wait for traffic switch
+      sleep 30
+
+      # Scale down blue environment
+      kubectl scale deployment message-router-blue -n $KUBERNETES_NAMESPACE_PROD --replicas=0
+  environment:
+    name: production
+    url: https://api.esb.local
+  when: manual
+  dependencies:
+    - performance-tests
+  only:
+    - main
+
+# ==================== CLEANUP ====================
+
+cleanup:
+  stage: .post
+  <<: *k8s-deploy-template
+  script:
+    - echo "Cleaning up old deployments and images..."
+    - kubectl delete pods -n $KUBERNETES_NAMESPACE_DEV --field-selector=status.phase=Succeeded
+    - kubectl delete pods -n $KUBERNETES_NAMESPACE_DEV --field-selector=status.phase=Failed
+  when: always
+  only:
+    - main
+    - develop
+
+# ==================== NOTIFICATIONS ====================
+
+notify-slack:
+  stage: .post
+  image: alpine:latest
+  before_script:
+    - apk add --no-cache curl
+  script:
+    - |
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        MESSAGE="Merge Request $CI_MERGE_REQUEST_IID: $CI_MERGE_REQUEST_TITLE has been processed with status: $CI_PIPELINE_SOURCE"
+      else
+        MESSAGE="Pipeline for $CI_COMMIT_REF_NAME completed with status: $CI_PIPELINE_SOURCE"
+      fi
+
+      curl -X POST -H 'Content-type: application/json' \
+      --data "{\"text\":\"$MESSAGE\"}" \
+      $SLACK_WEBHOOK_URL
+  when: always
+  only:
+    - main
+    - develop
+    - merge_requests

@@ -1,0 +1,260 @@
+version: '3.8'
+
+services:
+  # Infrastructure Services
+  postgres:
+    image: postgres:15-alpine
+    container_name: esb-postgres
+    environment:
+      POSTGRES_DB: esb_platform
+      POSTGRES_USER: esb_user
+      POSTGRES_PASSWORD: esb_password123
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/database/init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U esb_user -d esb_platform"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: esb-redis
+    command: redis-server --requirepass redispassword123
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: esb-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_logs:/var/lib/zookeeper/log
+    networks:
+      - esb-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: esb-kafka
+    depends_on:
+      zookeeper:
+        condition: service_started
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: true
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Monitoring Services
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: esb-prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - esb-network
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: esb-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_USERS_ALLOW_SIGN_UP: false
+    volumes:
+      - grafana_data:/var/lib/grafana
+    networks:
+      - esb-network
+
+  # ESB Services
+  message-router:
+    build:
+      context: ./services/message-router
+      dockerfile: Dockerfile
+    container_name: esb-message-router
+    ports:
+      - "8082:8082"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/esb_platform
+      - SPRING_DATASOURCE_USERNAME=esb_user
+      - SPRING_DATASOURCE_PASSWORD=esb_password123
+      - SPRING_REDIS_HOST=redis
+      - SPRING_REDIS_PASSWORD=redispassword123
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8082/api/v1/router/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  connector-service:
+    build:
+      context: ./services/connector-service
+      dockerfile: Dockerfile
+    container_name: esb-connector-service
+    ports:
+      - "8083:8083"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/esb_platform
+      - SPRING_DATASOURCE_USERNAME=esb_user
+      - SPRING_DATASOURCE_PASSWORD=esb_password123
+      - SPRING_REDIS_HOST=redis
+      - SPRING_REDIS_PASSWORD=redispassword123
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8083/api/v1/connectors/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  transformation-service:
+    build:
+      context: ./services/transformation-service
+      dockerfile: Dockerfile
+    container_name: esb-transformation-service
+    ports:
+      - "8084:8084"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/esb_platform
+      - SPRING_DATASOURCE_USERNAME=esb_user
+      - SPRING_DATASOURCE_PASSWORD=esb_password123
+      - SPRING_REDIS_HOST=redis
+      - SPRING_REDIS_PASSWORD=redispassword123
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8084/api/v1/transformations/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  telco-protocol-service:
+    build:
+      context: ./services/telco-protocol-service
+      dockerfile: Dockerfile
+    container_name: esb-telco-protocol-service
+    ports:
+      - "8085:8085"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/esb_platform
+      - SPRING_DATASOURCE_USERNAME=esb_user
+      - SPRING_DATASOURCE_PASSWORD=esb_password123
+      - SPRING_REDIS_HOST=redis
+      - SPRING_REDIS_PASSWORD=redispassword123
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - esb-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8085/api/v1/protocols/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # API Gateway
+  api-gateway:
+    image: nginx:alpine
+    container_name: esb-api-gateway
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/nginx.conf
+      - ./infrastructure/nginx/ssl:/etc/nginx/ssl
+    depends_on:
+      - message-router
+      - connector-service
+      - transformation-service
+      - telco-protocol-service
+    networks:
+      - esb-network
+
+volumes:
+  postgres_data:
+  redis_data:
+  zookeeper_data:
+  zookeeper_logs:
+  kafka_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  esb-network:
+    driver: bridge

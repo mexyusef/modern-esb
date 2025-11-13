@@ -1,0 +1,107 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-core
+  labels:
+    name: esb-core
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-telco
+  labels:
+    name: esb-telco
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-platform
+  labels:
+    name: esb-platform
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-monitoring
+  labels:
+    name: esb-monitoring
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: esb-security
+  labels:
+    name: esb-security
+    istio-injection: enabled
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: esb-cluster-config
+  namespace: esb-platform
+data:
+  cluster.domain: "esb.local"
+  environment: "development"
+  region: "us-west-2"
+  multi_az: "true"
+  node_count_min: "3"
+  node_count_max: "10"
+  instance_type: "m5.large"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: esb-core-network-policy
+  namespace: esb-core
+spec:
+  podSelector: {}
+  policyTypes:
+  - Ingress
+  - Egress
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: esb-core
+    - namespaceSelector:
+        matchLabels:
+          name: esb-telco
+    - namespaceSelector:
+        matchLabels:
+          name: esb-platform
+    - namespaceSelector:
+        matchLabels:
+          name: esb-security
+  egress:
+  - to:
+    - namespaceSelector:
+        matchLabels:
+          name: esb-core
+    - namespaceSelector:
+        matchLabels:
+          name: esb-telco
+    - namespaceSelector:
+        matchLabels:
+          name: esb-platform
+    - namespaceSelector:
+        matchLabels:
+          name: esb-security
+    - namespaceSelector:
+        matchLabels:
+          name: esb-monitoring
+    - namespaceSelector:
+        matchLabels:
+          name: kube-system
+  - to: []
+    ports:
+    - protocol: TCP
+      port: 53
+    - protocol: UDP
+      port: 53
+    - protocol: TCP
+      port: 443
+    - protocol: TCP
+      port: 8080

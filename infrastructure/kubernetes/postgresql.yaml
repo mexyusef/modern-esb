@@ -1,0 +1,309 @@
+# PostgreSQL Database Configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-config
+  namespace: esb-platform
+data:
+  postgres.conf: |
+    # PostgreSQL Configuration
+    listen_addresses = '*'
+    port = 5432
+    max_connections = 200
+    shared_buffers = 256MB
+    effective_cache_size = 1GB
+    maintenance_work_mem = 64MB
+    checkpoint_completion_target = 0.9
+    wal_buffers = 16MB
+    default_statistics_target = 100
+    random_page_cost = 1.1
+    effective_io_concurrency = 200
+
+    # Logging Configuration
+    logging_collector = on
+    log_directory = 'pg_log'
+    log_filename = 'postgresql-%Y-%m-%d_%H%M%S.log'
+    log_statement = 'all'
+    log_min_duration_statement = 1000
+
+    # Performance Monitoring
+    track_activities = on
+    track_counts = on
+    track_io_timing = on
+    track_functions = pl
+
+  pg_hba.conf: |
+    # PostgreSQL Client Authentication Configuration
+    # TYPE  DATABASE        USER            ADDRESS                 METHOD
+
+    # "local" is for Unix domain socket connections only
+    local   all             all                                     trust
+
+    # IPv4 local connections:
+    host    all             all             127.0.0.1/32            md5
+    host    all             all             0.0.0.0/0               md5
+
+    # IPv6 local connections:
+    host    all             all             ::1/128                 md5
+
+    # Allow replication connections from localhost, by a user with the
+    # replication privilege.
+    local   replication     all                                     trust
+    host    replication     all             127.0.0.1/32            md5
+    host    replication     all             ::1/128                 md5
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: esb-platform
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+      - name: postgres
+        image: postgres:15.0
+        ports:
+        - containerPort: 5432
+          name: postgres
+        env:
+        - name: POSTGRES_DB
+          value: "esb_platform"
+        - name: POSTGRES_USER
+          value: "esb_user"
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: password
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        volumeMounts:
+        - name: postgres-storage
+          mountPath: /var/lib/postgresql/data
+        - name: postgres-config
+          mountPath: /etc/postgresql/postgresql.conf
+          subPath: postgres.conf
+        - name: postgres-config
+          mountPath: /etc/postgresql/pg_hba.conf
+          subPath: pg_hba.conf
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+        livenessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - esb_user
+            - -d
+            - esb_platform
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          exec:
+            command:
+            - pg_isready
+            - -U
+            - esb_user
+            - -d
+            - esb_platform
+          initialDelaySeconds: 5
+          periodSeconds: 5
+      volumes:
+      - name: postgres-config
+        configMap:
+          name: postgres-config
+  volumeClaimTemplates:
+  - metadata:
+      name: postgres-storage
+    spec:
+      accessModes: [ "ReadWriteOnce" ]
+      resources:
+        requests:
+          storage: 20Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: esb-platform
+spec:
+  selector:
+    app: postgres
+  ports:
+  - port: 5432
+    targetPort: 5432
+  type: ClusterIP
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: postgres-secret
+  namespace: esb-platform
+type: Opaque
+data:
+  password: ZXNiX3Bhc3N3b3JkMTIz  # esb_password123
+
+---
+# Database Initialization
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-init
+  namespace: esb-platform
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: postgres-init
+        image: postgres:15.0
+        env:
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: password
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          # Wait for PostgreSQL to be ready
+          until pg_isready -h postgres -p 5432 -U esb_user
+          do
+            echo "Waiting for postgres..."
+            sleep 2
+          done
+
+          # Initialize ESB database schema
+          psql -h postgres -p 5432 -U esb_user -d esb_platform -c "
+          -- Message routing tables
+          CREATE TABLE IF NOT EXISTS message_routes (
+              id SERIAL PRIMARY KEY,
+              name VARCHAR(255) NOT NULL UNIQUE,
+              source_pattern VARCHAR(500),
+              destination_endpoint VARCHAR(500),
+              transformation_rules TEXT,
+              active BOOLEAN DEFAULT true,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Connector configuration
+          CREATE TABLE IF NOT EXISTS connectors (
+              id SERIAL PRIMARY KEY,
+              name VARCHAR(255) NOT NULL UNIQUE,
+              type VARCHAR(100) NOT NULL,
+              configuration JSONB NOT NULL,
+              status VARCHAR(50) DEFAULT 'INACTIVE',
+              health_check_url VARCHAR(500),
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Transformation templates
+          CREATE TABLE IF NOT EXISTS transformations (
+              id SERIAL PRIMARY KEY,
+              name VARCHAR(255) NOT NULL UNIQUE,
+              source_format VARCHAR(100) NOT NULL,
+              target_format VARCHAR(100) NOT NULL,
+              transformation_script TEXT,
+              schema_validation JSONB,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Service endpoints
+          CREATE TABLE IF NOT EXISTS service_endpoints (
+              id SERIAL PRIMARY KEY,
+              name VARCHAR(255) NOT NULL UNIQUE,
+              url VARCHAR(500) NOT NULL,
+              protocol VARCHAR(50) NOT NULL,
+              authentication_config JSONB,
+              timeout_ms INTEGER DEFAULT 5000,
+              retry_config JSONB,
+              active BOOLEAN DEFAULT true,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Telco-specific configurations
+          CREATE TABLE IF NOT EXISTS telco_protocols (
+              id SERIAL PRIMARY KEY,
+              protocol_name VARCHAR(100) NOT NULL UNIQUE,
+              version VARCHAR(50),
+              configuration JSONB,
+              supported_operations TEXT[],
+              active BOOLEAN DEFAULT true,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Message audit log
+          CREATE TABLE IF NOT EXISTS message_audit_log (
+              id SERIAL PRIMARY KEY,
+              message_id VARCHAR(255) NOT NULL,
+              source_system VARCHAR(100),
+              target_system VARCHAR(100),
+              message_type VARCHAR(100),
+              status VARCHAR(50),
+              processing_time_ms INTEGER,
+              error_message TEXT,
+              created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+          );
+
+          -- Performance metrics
+          CREATE TABLE IF NOT EXISTS performance_metrics (
+              id SERIAL PRIMARY KEY,
+              service_name VARCHAR(255) NOT NULL,
+              metric_type VARCHAR(100) NOT NULL,
+              metric_value DECIMAL(15,4) NOT NULL,
+              unit VARCHAR(50),
+              timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              tags JSONB
+          );
+
+          -- Indexes for performance
+          CREATE INDEX IF NOT EXISTS idx_message_routes_active ON message_routes(active);
+          CREATE INDEX IF NOT EXISTS idx_connectors_type ON connectors(type);
+          CREATE INDEX IF NOT EXISTS idx_connectors_status ON connectors(status);
+          CREATE INDEX IF NOT EXISTS idx_transformations_formats ON transformations(source_format, target_format);
+          CREATE INDEX IF NOT EXISTS idx_service_endpoints_protocol ON service_endpoints(protocol);
+          CREATE INDEX IF NOT EXISTS idx_message_audit_created ON message_audit_log(created_at);
+          CREATE INDEX IF NOT EXISTS idx_performance_metrics_service ON performance_metrics(service_name, timestamp);
+          CREATE INDEX IF NOT EXISTS idx_performance_metrics_type ON performance_metrics(metric_type, timestamp);
+
+          -- Insert default data
+          INSERT INTO message_routes (name, source_pattern, destination_endpoint) VALUES
+          ('default-route', '*', 'http://message-router:8080/api/v1/process')
+          ON CONFLICT (name) DO NOTHING;
+
+          INSERT INTO connectors (name, type, configuration, status) VALUES
+          ('http-connector', 'HTTP', '{\"port\": 8080, \"ssl\": false}', 'ACTIVE'),
+          ('tcp-connector', 'TCP', '{\"port\": 9000, \"host\": \"0.0.0.0\"}', 'ACTIVE'),
+          ('udp-connector', 'UDP', '{\"port\": 9001, \"host\": \"0.0.0.0\"}', 'INACTIVE')
+          ON CONFLICT (name) DO NOTHING;
+
+          INSERT INTO transformations (name, source_format, target_format, transformation_script) VALUES
+          ('json-to-xml', 'JSON', 'XML', '<transform name=\"json-to-xml\">...</transform>'),
+          ('xml-to-json', 'XML', 'JSON', '<transform name=\"xml-to-json\">...</transform>')
+          ON CONFLICT (name) DO NOTHING;
+
+          COMMIT;
+          "
+
+          echo "PostgreSQL database initialized successfully"
